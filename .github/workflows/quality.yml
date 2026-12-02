@@ -1,0 +1,46 @@
+name: Classifier quality check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Synthetic evaluation data
+        type: choice
+        required: true
+        default: baseline
+        options:
+          - baseline
+          - reversed-labels
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test the quality check
+        run: python -B -m unittest discover -s tests -v
+      - name: Train and verify the classifier
+        env:
+          SCENARIO: ${{ inputs.scenario || 'baseline' }}
+        run: python -B train.py --scenario "$SCENARIO" --report build/quality.json
+      - name: Retain the quality report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: classifier-quality
+          path: build/quality.json
+          if-no-files-found: warn
