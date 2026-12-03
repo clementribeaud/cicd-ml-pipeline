@@ -1,73 +1,70 @@
-"""Fit and test a small binary classifier with generated numeric examples."""
-
+"""Train and validate the course sentiment model. Legacy synthetic scenarios remain available."""
 import argparse
 import hashlib
-import json
-import math
-import random
+import sys
 from pathlib import Path
-from statistics import mean
+
+from synthetic_baseline import evaluate, main as synthetic_main
+
+MINIMUM_ACCURACY = 0.60
 
 
-def generate_samples(seed, count):
-    rng = random.Random(seed)
-    examples = []
-    for index in range(count):
-        label = index % 2
-        center = 1.5 if label else -1.5
-        reading = rng.uniform(center - 2, center + 2)
-        examples.append((round(reading, 6), label))
-    rng.shuffle(examples)
-    return examples
+def train(dataset, regularization):
+    import mlflow
+    import mlflow.sklearn
+    from mlflow.models import infer_signature
+    import pandas as pd
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.metrics import accuracy_score, confusion_matrix
+    from sklearn.model_selection import train_test_split
+    from sklearn.pipeline import make_pipeline
+    from sklearn.svm import LinearSVC
 
-
-def fit_midpoint(examples):
-    low = mean(reading for reading, label in examples if label == 0)
-    high = mean(reading for reading, label in examples if label == 1)
-    return (low + high) / 2
-
-
-def sample_digest(examples):
-    encoded = json.dumps(examples, separators=(",", ":")).encode("ascii")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def evaluate(scenario, minimum_accuracy):
-    training = generate_samples(seed=83, count=240)
-    heldout = generate_samples(seed=915, count=120)
-    if scenario == "reversed-labels":
-        heldout = [(reading, 1 - label) for reading, label in heldout]
-    midpoint = fit_midpoint(training)
-    correct = sum(int(reading >= midpoint) == label for reading, label in heldout)
-    accuracy = correct / len(heldout)
-    return {
-        "scenario": scenario,
-        "training_rows": len(training),
-        "evaluation_rows": len(heldout),
-        "training_sha256": sample_digest(training),
-        "evaluation_sha256": sample_digest(heldout),
-        "decision_boundary": midpoint,
-        "correct_predictions": correct,
-        "accuracy": accuracy,
-        "minimum_accuracy": minimum_accuracy,
-        "accepted": accuracy >= minimum_accuracy,
-    }
+    mlflow.set_tracking_uri(Path("mlruns").resolve().as_uri())
+    mlflow.set_experiment("sentiment-validation")
+    with mlflow.start_run(run_name=dataset.stem) as run:
+        df = pd.read_csv(dataset)
+        if not {"text", "sentiment"}.issubset(df) or df[["text", "sentiment"]].isna().any().any():
+            raise ValueError("Both text and sentiment are required for every review.")
+        if set(df.sentiment.unique()) != {0, 1}:
+            raise ValueError("Expected binary sentiment labels 0 and 1.")
+        train_rows, test_rows = train_test_split(
+            df, test_size=0.25, stratify=df.sentiment, random_state=42
+        )
+        model = make_pipeline(TfidfVectorizer(ngram_range=(1, 2)), LinearSVC(C=regularization, random_state=42))
+        model.fit(train_rows.text, train_rows.sentiment)
+        predictions = model.predict(test_rows.text)
+        accuracy = float(accuracy_score(test_rows.sentiment, predictions))
+        accepted = accuracy >= MINIMUM_ACCURACY
+        report = {"dataset": dataset.name, "accuracy": accuracy, "threshold": MINIMUM_ACCURACY,
+                  "train_rows": len(train_rows), "test_rows": len(test_rows),
+                  "correct": int((predictions == test_rows.sentiment).sum()), "accepted": accepted,
+                  "confusion_matrix": confusion_matrix(test_rows.sentiment, predictions, labels=[0, 1]).tolist()}
+        mlflow.log_params({"C": regularization, "seed": 42, "test_fraction": 0.25,
+                           "accuracy_threshold": MINIMUM_ACCURACY, "ngram_range": "1,2",
+                           "dataset": dataset.name, "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest()})
+        mlflow.log_metrics({"accuracy": accuracy, "train_rows": len(train_rows), "test_rows": len(test_rows)})
+        mlflow.log_dict(report, "validation.json")
+        mlflow.set_tag("gate", "pass" if accepted else "reject")
+        if accepted:
+            signature = infer_signature(test_rows.text.to_numpy(dtype=str), predictions)
+            mlflow.sklearn.log_model(model, "sentiment-model", signature=signature,
+                                     pip_requirements=Path("requirements.txt").read_text().splitlines())
+        print(f"{dataset.name}: {report['correct']}/{len(test_rows)} correct; accuracy={accuracy:.3f}; "
+              f"threshold={MINIMUM_ACCURACY:.2f}; accepted={accepted}; run={run.info.run_id}")
+        if not accepted:
+            mlflow.end_run(status="FAILED")
+        return 0 if accepted else 1
 
 
 def main():
+    if any(arg.split("=")[0] in {"--scenario", "--minimum-accuracy", "--report"} for arg in sys.argv[1:]):
+        return synthetic_main()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", choices=("baseline", "reversed-labels"), default="baseline")
-    parser.add_argument("--minimum-accuracy", type=float, default=0.80)
-    parser.add_argument("--report", type=Path, default=Path("build/quality.json"))
+    parser.add_argument("--data", type=Path, default=Path("data/reviews.csv"))
+    parser.add_argument("--C", type=float, default=1.0)
     args = parser.parse_args()
-    if not math.isfinite(args.minimum_accuracy) or not 0 <= args.minimum_accuracy <= 1:
-        parser.error("--minimum-accuracy must be a finite number between 0 and 1")
-    report = evaluate(args.scenario, args.minimum_accuracy)
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    summary = json.dumps(report, indent=2, sort_keys=True)
-    args.report.write_text(summary + "\n", encoding="utf-8")
-    print(summary)
-    return 0 if report["accepted"] else 1
+    return train(args.data, args.C)
 
 
 if __name__ == "__main__":
